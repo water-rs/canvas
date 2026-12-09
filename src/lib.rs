@@ -39,11 +39,9 @@
 //!
 //! - `image` (default): raster images on the canvas — `CanvasImage`,
 //!   `ImageError`, `DrawingContext::draw_image`, `draw_image_scaled`,
-//!   `draw_image_sub` and the `CanvasResource::Image` arm. Decoding runs through
-//!   `waterui-graphics`'s `image_decode`, which that crate gates behind its
-//!   `gpu` feature, so this is the feature that pulls in the `wgpu` stack.
-//!   Vector drawing needs none of it: build with `default-features = false` on
-//!   a CPU-only target and neither the codecs nor `wgpu` are linked.
+//!   `draw_image_sub` and the `CanvasResource::Image` arm. Vector drawing needs
+//!   none of it: build with `default-features = false` on a CPU-only target to
+//!   omit the image codecs.
 
 extern crate alloc;
 
@@ -62,11 +60,8 @@ pub mod gradient;
 #[cfg(feature = "image")]
 pub mod image;
 
-/// Collected drawing operations and their replay into a `draw::Recorder`.
+/// Collected drawing operations and their replay into `waterui_graphics::canvas`.
 mod ops;
-
-/// Registered resource handles kept with a mounted canvas.
-mod resources;
 
 /// Text rendering support for Canvas.
 pub mod text;
@@ -86,18 +81,21 @@ pub use image::{CanvasImage, ImageError};
 pub use text::{FontSpec, FontStyle, FontWeight, TextMetrics};
 
 use alloc::boxed::Box;
-use alloc::rc::Rc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::cell::Cell;
+use core::cell::RefCell;
 
-use nami::Signal;
-use nami::SignalExt;
+use kurbo::Shape as _;
 use nami::signal::IntoSignal;
-use waterui_core::IntoSignalF32;
-use waterui_core::layout::{Affine2, Point, Rect, Size, StretchAxis};
-use waterui_graphics::{Color, RecordingResources, WorkingColor};
+use nami::{Binding, Computed, Signal, SignalExt};
+use waterui_core::layout::{Point, Rect, Size};
+#[cfg(feature = "image")]
+use waterui_graphics::canvas::Sampling;
+use waterui_graphics::canvas::{Glyph, GlyphStyle, Layer, Paint};
+use waterui_graphics::{Color, WorkingColor};
+use waterui_layout::Affine2;
+use waterui_signal::IntoSignalF32;
 
 fn affine2_to_kurbo(t: Affine2) -> kurbo::Affine {
     kurbo::Affine::new([
@@ -110,17 +108,9 @@ fn affine2_to_kurbo(t: Affine2) -> kurbo::Affine {
     ])
 }
 
-// Internal imports for rendering (not exposed to users)
-#[cfg(feature = "image")]
-use waterui_graphics::draw::Sampling;
-use waterui_graphics::draw::kurbo::Shape as _;
-use waterui_graphics::draw::{Fixed, Glyph, GlyphStyle, Group, Live, Paint, Recorder};
-
 use crate::conversions::{point_to_kurbo, rect_to_kurbo};
 use crate::ops::{Op, OpTree};
-use crate::resources::Resources;
 use crate::state::{DrawingState, FillStyle, StrokeStyle};
-use waterui_graphics::{SceneContent, SceneInvalidator, SceneView};
 
 /// A canvas for 2D vector graphics rendering.
 ///
@@ -185,19 +175,30 @@ impl Canvas {
 
 impl waterui_core::View for Canvas {
     fn body(self, env: &waterui_core::Environment) -> impl waterui_core::View {
-        SceneView::new(CanvasContent {
+        let generation = Binding::<u64>::container(0);
+        let state = RefCell::new(CanvasContent {
             draw_fn: self.draw_fn,
             env: env.clone(),
-            invalidator: None,
-            pending_redraw: Rc::new(Cell::new(false)),
+            generation: generation.clone(),
             active_guards: Vec::new(),
             text_engine: TextEngine::default(),
-            resources: Resources::default(),
+        });
+        waterui_graphics::canvas::Canvas::new(move |cx| {
+            let trigger = cx.size().zip(&generation);
+            let clock_gen = generation.clone();
+            cx.scope(trigger, move |cx, (size, _)| {
+                let (ops, requested_next_frame) =
+                    state.borrow_mut().collect(size.width, size.height);
+                ops::replay(ops, cx);
+                if requested_next_frame {
+                    let clock_gen = clock_gen.clone();
+                    let guard = cx.time().watch(move |_| {
+                        clock_gen.set(clock_gen.snapshot().wrapping_add(1));
+                    });
+                    cx.keep(guard);
+                }
+            });
         })
-    }
-
-    fn stretch_axis(&self) -> StretchAxis {
-        StretchAxis::Both
     }
 }
 
@@ -214,8 +215,7 @@ impl TextEngine {
 }
 
 struct ReactiveFrameState<'a> {
-    pending_redraw: Rc<Cell<bool>>,
-    invalidator: Option<SceneInvalidator>,
+    generation: &'a Binding<u64>,
     guards: &'a mut Vec<Box<dyn Any>>,
 }
 
@@ -227,17 +227,17 @@ struct ReactiveFrameState<'a> {
 #[derive(Debug, Clone)]
 enum StylePaint {
     /// An env-resolved colour, bound as a signal.
-    Color(nami::Computed<WorkingColor>),
+    Color(Computed<WorkingColor>),
     /// A paint signal — gradients rebuild their stops from colour signals.
-    Signal(nami::Computed<Paint>),
+    Signal(Computed<Paint>),
 }
 
 impl StylePaint {
-    /// Boxes the source into a live operand for one op.
-    fn live(&self) -> Live<Paint> {
+    /// Returns the signal backing this paint operand.
+    fn live(&self) -> Computed<Paint> {
         match self {
-            Self::Color(signal) => Live::from(signal.map(Paint::Solid)),
-            Self::Signal(signal) => Live::from(signal.clone()),
+            Self::Color(signal) => signal.map(Paint::Color).computed(),
+            Self::Signal(signal) => signal.clone(),
         }
     }
 }
@@ -326,13 +326,9 @@ impl DrawingContext<'_> {
         S: Signal + 'static,
         S::Guard: 'static,
     {
-        let pending_redraw = Rc::clone(&self.reactive.pending_redraw);
-        let invalidator = self.reactive.invalidator.clone();
+        let generation = self.reactive.generation.clone();
         let guard = signal.watch(move |_| {
-            pending_redraw.set(true);
-            if let Some(invalidator) = &invalidator {
-                invalidator();
-            }
+            generation.set(generation.snapshot().wrapping_add(1));
         });
         self.reactive.guards.push(Box::new(guard));
     }
@@ -649,7 +645,7 @@ impl DrawingContext<'_> {
             transform: self.current_state.transform,
             path: shape_path,
             rule: self.current_state.fill_rule,
-            paint: Fixed(Paint::Solid(WorkingColor::TRANSPARENT)).into(),
+            paint: Computed::constant(Paint::Color(WorkingColor::TRANSPARENT)),
         });
     }
 
@@ -949,12 +945,7 @@ impl DrawingContext<'_> {
         self.ops.push(Op::Image {
             transform: final_transform,
             image: image.clone(),
-            dst: kurbo::Rect::new(
-                0.0,
-                0.0,
-                f64::from(image.width()),
-                f64::from(image.height()),
-            ),
+            dst: Rect::new(Point::zero(), image.size()),
             sampling: Sampling::Linear,
         });
         self.pop_global_alpha_layer_if_needed(pushed_alpha);
@@ -1037,12 +1028,7 @@ impl DrawingContext<'_> {
         self.ops.push(Op::Image {
             transform: final_transform,
             image: image.clone(),
-            dst: kurbo::Rect::new(
-                0.0,
-                0.0,
-                f64::from(image.width()),
-                f64::from(image.height()),
-            ),
+            dst: Rect::new(Point::zero(), image.size()),
             sampling: Sampling::Linear,
         });
 
@@ -1184,10 +1170,8 @@ impl DrawingContext<'_> {
     }
 
     /// The isolated group that a global-alpha or `push_alpha_*` layer applies.
-    const fn layer_group(&self, alpha: f32) -> Group {
-        Group::new()
-            .opacity(alpha)
-            .blend(self.current_state.blend_mode)
+    const fn layer_group(&self, alpha: f32) -> Layer {
+        Layer::opacity(alpha).blend(self.current_state.blend_mode)
     }
 
     fn push_global_alpha_layer_if_needed(&mut self, clip_shape: &kurbo::BezPath) -> bool {
@@ -1242,7 +1226,6 @@ impl DrawingContext<'_> {
                             id: glyph.id,
                             x: run_x + glyph.x,
                             y: run_y - glyph.y,
-                            transform: None,
                         };
                         run_x += glyph.advance;
                         positioned
@@ -1312,11 +1295,9 @@ const fn parley_font_style(style: FontStyle) -> parley::FontStyle {
 struct CanvasContent {
     draw_fn: Box<dyn FnMut(&mut DrawingContext)>,
     env: waterui_core::Environment,
-    invalidator: Option<SceneInvalidator>,
-    pending_redraw: Rc<Cell<bool>>,
+    generation: Binding<u64>,
     active_guards: Vec<Box<dyn Any>>,
     text_engine: TextEngine,
-    resources: Resources,
 }
 
 impl CanvasContent {
@@ -1324,7 +1305,6 @@ impl CanvasContent {
     /// closure asked for another frame.
     fn collect(&mut self, width: f32, height: f32) -> (Vec<Op>, bool) {
         self.active_guards.clear();
-        self.pending_redraw.set(false);
         let mut tree = OpTree::default();
         tree.begin_frame();
         let mut ctx = DrawingContext {
@@ -1335,8 +1315,7 @@ impl CanvasContent {
             state_stack: Vec::new(),
             current_state: DrawingState::new(),
             reactive: ReactiveFrameState {
-                pending_redraw: Rc::clone(&self.pending_redraw),
-                invalidator: self.invalidator.clone(),
+                generation: &self.generation,
                 guards: &mut self.active_guards,
             },
             text_engine: &mut self.text_engine,
@@ -1346,32 +1325,6 @@ impl CanvasContent {
         let requested_next_frame = ctx.requested_next_frame;
         drop(ctx);
         (tree.take(), requested_next_frame)
-    }
-}
-
-impl SceneContent for CanvasContent {
-    fn build_scene(
-        &mut self,
-        recorder: &mut Recorder,
-        resources: &mut RecordingResources<'_>,
-        width: f32,
-        height: f32,
-    ) -> bool {
-        let (ops, requested_next_frame) = self.collect(width, height);
-        ops::replay(ops, recorder, &mut self.resources, resources);
-        self.resources.end_frame();
-        requested_next_frame || self.pending_redraw.replace(false)
-    }
-
-    fn rebuild_for_engine(&mut self) {
-        // The registration handles name resources on the engine that
-        // created them; the next `build_scene` re-registers every source
-        // the drawing still uses on the replacement engine.
-        self.resources = Resources::default();
-    }
-
-    fn set_invalidator(&mut self, invalidator: Option<SceneInvalidator>) {
-        self.invalidator = invalidator;
     }
 }
 
@@ -1387,6 +1340,7 @@ mod tests {
         tree.begin_frame();
         let mut text_engine = TextEngine::default();
         let mut guards: Vec<Box<dyn Any>> = Vec::new();
+        let generation = Binding::<u64>::container(0);
         {
             let mut ctx = DrawingContext {
                 ops: &mut tree,
@@ -1396,8 +1350,7 @@ mod tests {
                 state_stack: Vec::new(),
                 current_state: DrawingState::new(),
                 reactive: ReactiveFrameState {
-                    pending_redraw: Rc::new(Cell::new(false)),
-                    invalidator: None,
+                    generation: &generation,
                     guards: &mut guards,
                 },
                 text_engine: &mut text_engine,
@@ -1436,44 +1389,30 @@ mod tests {
 
     /// Renders the same drawing on the Cherenkov GPU engine and the CPU raster
     /// engine.
-    ///
-    /// The PNGs are for looking at — engine output is not pixel-stable across
-    /// platforms — so nothing about them is asserted pixel-wise.
     #[test]
     fn cherenkov_engines_render_a_canvas() {
+        use waterui_graphics::canvas::Drawing;
         use waterui_graphics::{OffscreenRenderer, OffscreenSize};
 
-        let directory = std::path::Path::new("/tmp/waterui_scene_engines");
-        std::fs::create_dir_all(directory).expect("output directory must be creatable");
         let size = OffscreenSize::try_from_pixels(400, 220).expect("test size must be valid");
+        let ops = collect_ops(draw_every_command);
+        let drawing = Drawing::record(Size::new(640.0, 480.0), |dcx| {
+            ops::replay_drawing(ops, dcx);
+        });
 
-        let make_content = || CanvasContent {
-            draw_fn: Box::new(draw_every_command),
-            env: waterui_core::Environment::new(),
-            invalidator: None,
-            pending_redraw: Rc::new(Cell::new(false)),
-            active_guards: Vec::new(),
-            text_engine: TextEngine::default(),
-            resources: Resources::default(),
-        };
-
-        let gpu = OffscreenRenderer::<waterui_graphics::cherenkov_gpu::Gpu>::new()
+        let gpu = OffscreenRenderer::<waterui_graphics::backend::cherenkov_gpu::Gpu>::new()
             .expect("scene render requires a working GPU engine");
-        let mut content = make_content();
-        // The frame that first draws the font registers it, so one render
-        // produces the complete drawing.
-        gpu.render(&mut content, size, 1.0)
-            .expect("offscreen render should succeed")
-            .save_png(directory.join("gpu.png"))
-            .expect("png should be written");
+        let gpu_image = gpu
+            .render_drawing(&drawing, size)
+            .expect("offscreen GPU render should succeed");
+        assert_ne!(gpu_image.pixel(10, 10)[3], 0);
 
-        let cpu = OffscreenRenderer::<waterui_graphics::cherenkov_cpu::Raster>::cpu()
+        let cpu = OffscreenRenderer::<waterui_graphics::backend::cherenkov_cpu::Raster>::cpu()
             .expect("raster engine should initialise");
-        let mut content = make_content();
-        cpu.render(&mut content, size, 1.0)
-            .expect("offscreen render should succeed")
-            .save_png(directory.join("raster.png"))
-            .expect("png should be written");
+        let cpu_image = cpu
+            .render_drawing(&drawing, size)
+            .expect("offscreen CPU render should succeed");
+        assert_ne!(cpu_image.pixel(10, 10)[3], 0);
     }
 
     #[test]

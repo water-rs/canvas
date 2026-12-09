@@ -1,18 +1,25 @@
 //! End-to-end tests for the `canvas` component.
 //!
-//! The scene tests mount a [`Canvas`] the way a backend does — `View::body`
-//! produces a `SceneView`, the `SceneContent` inside it is what an engine
-//! renders — and render it offscreen through the Cherenkov GPU engine and
-//! the CPU raster engine. The PNGs land in `/tmp/waterui_canvas_e2e/`; engine
-//! output is not pixel-stable across platforms, so nothing is asserted about
-//! the pixels. The accessibility tests mount the view in the semantic harness
-//! and inspect the tree it publishes.
+//! The scene tests mount a [`Canvas`] into its [`CanvasView`] leaf the way a
+//! backend does and drive rendering through both the Cherenkov GPU engine and
+//! the CPU raster engine. The accessibility tests mount the view in the semantic
+//! harness and inspect the tree it publishes.
+
+use std::rc::Rc;
 
 use waterui_canvas::Canvas;
 use waterui_core::layout::{Point, Rect, Size};
 use waterui_core::{AnyView, Environment, Native, View as _};
+use waterui_graphics::OffscreenImage;
+use waterui_graphics::backend::cherenkov::{
+    Engine, FrameTime, Offscreen, OffscreenFormat, Uploads,
+};
+use waterui_graphics::backend::cherenkov_cpu::{Raster, RasterConfig};
+use waterui_graphics::backend::cherenkov_gpu::{Gpu, GpuConfig};
+use waterui_graphics::backend::{
+    CanvasSession, CanvasView, Rgba8, Rgba16F, SceneCaps, SceneFrame, SceneUpdate,
+};
 use waterui_graphics::color::Srgb;
-use waterui_graphics::{OffscreenRenderer, OffscreenSize, SceneView};
 
 fn canvas_fill_rect_view() -> Canvas {
     Canvas::new(|ctx| {
@@ -40,72 +47,85 @@ fn canvas_stroke_and_clip_view() -> Canvas {
     })
 }
 
-/// Extracts the `SceneContent` a mounted `Canvas` carries, the way a backend
-/// does when it meets the `Native<SceneView>` leaf.
-fn mounted_content(view: Canvas, env: &Environment) -> Box<dyn waterui_graphics::SceneContent> {
-    // `Canvas::body` returns the `SceneView`; calling `body` on it wraps it as
-    // the native leaf `AnyView` a backend would see.
-    let leaf = view.body(env).body(env);
+/// Extracts the [`CanvasView`] leaf a mounted [`Canvas`] produces.
+fn mounted_view(view: Canvas, env: &Environment) -> CanvasView {
+    let leaf = view.body(env).body(env).body(env);
     let any = AnyView::new(leaf);
     let native = any
-        .downcast::<Native<SceneView>>()
-        .unwrap_or_else(|_| panic!("Canvas must mount as a Native<SceneView>"));
-    native.into_inner().into_content()
+        .downcast::<Native<CanvasView>>()
+        .unwrap_or_else(|_| panic!("Canvas must mount as a Native<CanvasView>"));
+    native.into_inner()
 }
 
-fn render_on_both_engines(make_view: impl Fn() -> Canvas, name: &str) {
-    use waterui_graphics::OffscreenImage;
+fn render_view<B: SceneCaps + Uploads<Rgba8> + Uploads<Rgba16F>>(
+    engine: &Rc<Engine<B>>,
+    view: &mut CanvasView,
+    width: u32,
+    height: u32,
+) -> OffscreenImage {
+    let resources = B::resources(Rc::clone(engine));
+    let surface = engine
+        .surface(
+            Offscreen::new((width, height), OffscreenFormat::LinearF16),
+            || {},
+        )
+        .expect("offscreen surface must be created");
+    let mut session = CanvasSession::new();
+    let frame = SceneFrame::new(
+        f32::from(u16::try_from(width).expect("test width fits in u16")),
+        f32::from(u16::try_from(height).expect("test height fits in u16")),
+        1.0,
+        FrameTime::now().instant(),
+    );
+    let recorded = surface.record(|recorder| {
+        let _ = view.record(&mut session, recorder, &resources, frame);
+    });
+    surface.update(|tx| {
+        tx[surface.root()].content(recorded);
+    });
+    engine.wait_pending_shaders();
+    engine
+        .render(FrameTime::now())
+        .expect("offscreen render must succeed");
+    let readback = surface.readback().expect("surface readback must succeed");
+    OffscreenImage::from_readback(&readback)
+}
 
-    let directory = std::path::Path::new("/tmp/waterui_canvas_e2e");
-    std::fs::create_dir_all(directory).expect("output directory must be creatable");
-    let size = OffscreenSize::try_from_pixels(320, 200).expect("test size must be valid");
+fn render_on_both_engines(make_view: impl Fn() -> Canvas) {
     let env = Environment::new();
 
-    let save = |image: OffscreenImage, file: &str| {
-        image
-            .save_png(directory.join(file))
-            .expect("png should be written");
-    };
+    let gpu =
+        Rc::new(Engine::<Gpu>::new(GpuConfig::default()).expect("GPU engine must initialize"));
+    let mut gpu_view = mounted_view(make_view(), &env);
+    let gpu_image = render_view(&gpu, &mut gpu_view, 320, 200);
+    assert_ne!(gpu_image.pixel(40, 30)[3], 0);
 
-    let gpu = OffscreenRenderer::<waterui_graphics::cherenkov_gpu::Gpu>::new()
-        .expect("scene render requires a working GPU engine");
-    let mut content = mounted_content(make_view(), &env);
-    // The frame that first draws a resource registers it, so one render
-    // produces the complete drawing.
-    save(
-        gpu.render(content.as_mut(), size, 1.0)
-            .expect("offscreen render should succeed"),
-        &format!("{name}-gpu.png"),
+    let cpu = Rc::new(
+        Engine::<Raster>::new(RasterConfig::default()).expect("raster engine must initialize"),
     );
-
-    let cpu = OffscreenRenderer::<waterui_graphics::cherenkov_cpu::Raster>::cpu()
-        .expect("raster engine should initialise");
-    let mut content = mounted_content(make_view(), &env);
-    save(
-        cpu.render(content.as_mut(), size, 1.0)
-            .expect("offscreen render should succeed"),
-        &format!("{name}-raster.png"),
-    );
+    let mut cpu_view = mounted_view(make_view(), &env);
+    let cpu_image = render_view(&cpu, &mut cpu_view, 320, 200);
+    assert_ne!(cpu_image.pixel(40, 30)[3], 0);
 }
 
 #[test]
 fn canvas_fill_rect_renders_on_gpu_and_raster() {
-    render_on_both_engines(canvas_fill_rect_view, "fill-rect");
+    render_on_both_engines(canvas_fill_rect_view);
 }
 
 #[test]
 fn canvas_stroke_and_clip_renders_on_gpu_and_raster() {
-    render_on_both_engines(canvas_stroke_and_clip_view, "stroke-clip");
+    render_on_both_engines(canvas_stroke_and_clip_view);
 }
 
-/// A canvas whose draw closure first reaches for an image on a later frame
-/// shows it in that frame: `build_scene` registers the source on demand, so
-/// no mount-time registration pass has to have run for a late resource.
+/// A canvas whose draw closure first reaches for an image when a tracked signal
+/// flips shows it on the next frame: the retained surface updates in place and
+/// registers the newly visible image on demand.
 #[cfg(feature = "image")]
 #[test]
 fn canvas_draws_an_image_first_seen_on_a_later_frame() {
     let env = Environment::new();
-    let frame = std::cell::Cell::new(0u32);
+    let show_image = nami::Binding::container(false);
     let pixels: Vec<u8> = [255u8, 0, 0, 255]
         .into_iter()
         .cycle()
@@ -113,31 +133,59 @@ fn canvas_draws_an_image_first_seen_on_a_later_frame() {
         .collect();
     let image = waterui_canvas::CanvasImage::from_rgba_pixels(8, 8, &pixels)
         .expect("test image must be constructible");
-    let view = Canvas::new(move |ctx| {
-        frame.set(frame.get() + 1);
+    let view = Canvas::with_signal(show_image.clone(), move |ctx, visible| {
         ctx.set_fill_style(Srgb::BLACK);
         ctx.fill_rect(Rect::from_size(Size::new(ctx.width, ctx.height)));
-        if frame.get() >= 2 {
+        if visible {
             ctx.draw_image(&image, Point::new(40.0, 40.0));
         }
     });
-    let mut content = mounted_content(view, &env);
-    let size = OffscreenSize::try_from_pixels(160, 120).expect("test size must be valid");
-    let cpu = OffscreenRenderer::<waterui_graphics::cherenkov_cpu::Raster>::cpu()
-        .expect("raster engine should initialise");
 
-    let first = cpu
-        .render(content.as_mut(), size, 1.0)
-        .expect("the first frame renders without the image");
+    let mut view = mounted_view(view, &env);
+    let cpu = Rc::new(
+        Engine::<Raster>::new(RasterConfig::default()).expect("raster engine must initialize"),
+    );
+    let resources = Raster::resources(Rc::clone(&cpu));
+    let surface = cpu
+        .surface(
+            Offscreen::new((160, 120), OffscreenFormat::LinearF16),
+            || {},
+        )
+        .expect("offscreen surface must be created");
+    let mut session = CanvasSession::new();
+
+    let frame1 = SceneFrame::new(160.0, 120.0, 1.0, FrameTime::now().instant());
+    let recorded = surface.record(|recorder| {
+        let _ = view.record(&mut session, recorder, &resources, frame1);
+    });
+    surface.update(|tx| {
+        tx[surface.root()].content(recorded);
+    });
+    cpu.render(FrameTime::now())
+        .expect("frame one renders without the image");
+    let first = OffscreenImage::from_readback(&surface.readback().expect("readback succeeds"));
     assert_eq!(
         first.pixel(44, 44),
         [0, 0, 0, 255],
         "frame one draws only the black background"
     );
 
-    let second = cpu
-        .render(content.as_mut(), size, 1.0)
-        .expect("the second frame registers and draws the image");
+    show_image.set(true);
+    let frame2 = SceneFrame::new(160.0, 120.0, 1.0, FrameTime::now().instant());
+    match view.prepare(&mut session, &resources, frame2) {
+        SceneUpdate::Retained { .. } => {}
+        SceneUpdate::Record => {
+            let recorded = surface.record(|recorder| {
+                let _ = view.record(&mut session, recorder, &resources, frame2);
+            });
+            surface.update(|tx| {
+                tx[surface.root()].content(recorded);
+            });
+        }
+    }
+    cpu.render(FrameTime::now())
+        .expect("frame two registers and draws the image");
+    let second = OffscreenImage::from_readback(&surface.readback().expect("readback succeeds"));
     let [r, g, b, a] = second.pixel(44, 44);
     assert!(
         r > 200 && g < 60 && b < 60 && a > 200,

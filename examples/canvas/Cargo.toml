@@ -1,0 +1,13 @@
+[package]
+name = "canvas-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["image"]
+image = ["waterui-canvas/image"]
+
+[dependencies]
+waterui = "0.5.2"
+waterui-canvas = { path = "../.." }

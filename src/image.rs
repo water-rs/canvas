@@ -3,20 +3,21 @@
 use alloc::sync::Arc;
 
 use waterui_core::layout::Size;
+use waterui_graphics::canvas::{ImageSource, PixelBuffer, PixelFormat};
 
 /// A decoded image the canvas can draw.
 ///
 /// Pixel data is sRGB, straight (non-premultiplied) RGBA8. The same
-/// `CanvasImage` is registered with the engine once per mount and then drawn
-/// by id, so reuse it across frames rather than rebuilding it.
+/// `CanvasImage` shares one [`ImageSource`] so it is registered with the
+/// engine once per mount and then drawn by id across frames.
 #[derive(Debug, Clone)]
 pub struct CanvasImage {
-    /// The RGBA8 pixel buffer.
-    pub(crate) pixels: Arc<[u8]>,
+    /// Cached `waterui-graphics` image source backed by the RGBA8 buffer.
+    source: ImageSource,
     /// Width in pixels.
-    pub(crate) width: u32,
+    width: u32,
     /// Height in pixels.
-    pub(crate) height: u32,
+    height: u32,
 }
 
 impl CanvasImage {
@@ -34,8 +35,14 @@ impl CanvasImage {
                 got: pixels.len(),
             });
         }
+        let pixels: Arc<[u8]> = Arc::from(pixels);
+        let source = ImageSource::new(PixelBuffer::new(width, height, PixelFormat::Rgba8, pixels))
+            .map_err(|_| ImageError::InvalidPixelData {
+                expected,
+                got: expected,
+            })?;
         Ok(Self {
-            pixels: Arc::from(pixels),
+            source,
             width,
             height,
         })
@@ -47,18 +54,17 @@ impl CanvasImage {
     ///
     /// # Errors
     ///
-    /// [`ImageError::Decode`] when the bytes cannot be decoded.
+    /// [`ImageError::DecodeError`] when the bytes cannot be decoded.
     #[cfg(feature = "image")]
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ImageError> {
-        let dynamic = waterui_graphics::image_decode::load_dynamic_image(bytes)
-            .map_err(ImageError::DecodeError)?;
+        let dynamic = ::image::load_from_memory(bytes).map_err(ImageError::DecodeError)?;
         let rgba = dynamic.to_rgba8();
         let (width, height) = rgba.dimensions();
-        Ok(Self {
-            pixels: Arc::from(rgba.into_raw().as_slice()),
-            width,
-            height,
-        })
+        Self::from_rgba_pixels(width, height, &rgba.into_raw())
+    }
+
+    pub(crate) const fn source(&self) -> &ImageSource {
+        &self.source
     }
 
     /// Width in pixels.
