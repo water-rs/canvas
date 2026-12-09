@@ -1,22 +1,25 @@
 //! Collected drawing operations.
 //!
 //! A [`DrawingContext`](crate::DrawingContext) records into an [`OpTree`] while
-//! the user's draw closure runs. `CanvasContent` then replays the tree into the
-//! host's `draw::Recorder` on every commit, registering fonts and
-//! images with the recording's `RecordingResources` as each is first drawn.
+//! the user's draw closure runs, and `replay` forwards those commands into a
+//! `waterui_graphics::canvas` context (`Cx` for live mounted views or
+//! `DrawingCx` for offscreen static recordings).
 
 use alloc::{sync::Arc, vec::Vec};
+use std::collections::HashMap;
 
+use kurbo::{Affine, BezPath, PathEl};
+use nami::{Computed, Signal as _};
 use parley::FontData;
-use waterui_graphics::RecordingResources;
+use waterui_core::layout::Point;
 #[cfg(feature = "image")]
-use waterui_graphics::draw::Sampling;
+use waterui_core::layout::{Rect, Size};
 #[cfg(feature = "image")]
-use waterui_graphics::draw::kurbo::Rect;
-use waterui_graphics::draw::kurbo::{Affine, BezPath, Stroke};
-use waterui_graphics::draw::{
-    Draw, EvenOdd, Glyph, GlyphRun, GlyphStyle, Group, Live, Paint, Recorder,
+use waterui_graphics::canvas::Sampling;
+use waterui_graphics::canvas::{
+    self, Cx, DrawingCx, Font, Glyph, GlyphRun, GlyphStyle, Layer, Paint, StrokeStyle,
 };
+use waterui_layout::Affine2;
 
 use crate::FillRule;
 #[cfg(feature = "image")]
@@ -34,7 +37,7 @@ pub enum Op {
         /// Fill rule applied to `path`.
         rule: FillRule,
         /// The paint.
-        paint: Live<Paint>,
+        paint: Computed<Paint>,
     },
     /// Stroke `path` with `stroke` and `paint`.
     Stroke {
@@ -43,26 +46,26 @@ pub enum Op {
         /// The path to stroke.
         path: BezPath,
         /// Stroke style.
-        stroke: Stroke,
+        stroke: StrokeStyle,
         /// The paint.
-        paint: Live<Paint>,
+        paint: Computed<Paint>,
     },
     /// Draw one glyph run.
     Glyphs {
         /// Geometry transform applied to the whole op.
         transform: Affine,
-        /// The font data backing the run; resolves to a `FontId` at replay.
+        /// The font data backing the run.
         font: FontData,
         /// Font size in points.
         size: f32,
-        /// Variation coordinates.
+        /// Variation coordinates (`F2Dot14` fixed-point values from `parley`).
         coords: Arc<[i16]>,
         /// Positioned glyphs in the run's local space.
         glyphs: Arc<[Glyph]>,
         /// Fill or stroke style of the run.
         style: GlyphStyle,
         /// The paint.
-        paint: Live<Paint>,
+        paint: Computed<Paint>,
         /// Extra alpha folded over the run (brush alpha).
         alpha: f32,
     },
@@ -71,7 +74,7 @@ pub enum Op {
     Image {
         /// Geometry transform applied to the whole op.
         transform: Affine,
-        /// The source image; resolves to an `ImageId` at replay.
+        /// The source image.
         image: CanvasImage,
         /// Destination rectangle in local space.
         dst: Rect,
@@ -89,7 +92,7 @@ pub enum Op {
         /// Ops inside the clip.
         body: Vec<Self>,
     },
-    /// Clip `body` to `path`, then isolate it as `group`.
+    /// Clip `body` to `path`, then isolate it as `layer`.
     Layer {
         /// Geometry transform applied to the clip shape only.
         transform: Affine,
@@ -97,8 +100,8 @@ pub enum Op {
         path: BezPath,
         /// Fill rule applied to the clip path.
         rule: FillRule,
-        /// The isolated group style.
-        group: Group,
+        /// The isolated layer style.
+        layer: Layer,
         /// Ops inside the layer.
         body: Vec<Self>,
     },
@@ -124,7 +127,7 @@ struct ClipScope {
     rule: FillRule,
     /// Set when the scope is also an isolated layer (`push_alpha_*`,
     /// `push_global_alpha_layer_if_needed`).
-    group: Option<Group>,
+    layer: Option<Layer>,
 }
 
 impl OpTree {
@@ -144,20 +147,20 @@ impl OpTree {
                 transform,
                 path,
                 rule,
-                group: None,
+                layer: None,
             }),
             ..Frame::default()
         });
     }
 
-    /// Opens an isolated layer: clip to `path`, then group `body` as `group`.
-    pub fn begin_layer(&mut self, transform: Affine, path: BezPath, rule: FillRule, group: Group) {
+    /// Opens an isolated layer: clip to `path`, then group `body` as `layer`.
+    pub fn begin_layer(&mut self, transform: Affine, path: BezPath, rule: FillRule, layer: Layer) {
         self.frames.push(Frame {
             clip: Some(ClipScope {
                 transform,
                 path,
                 rule,
-                group: Some(group),
+                layer: Some(layer),
             }),
             ..Frame::default()
         });
@@ -169,12 +172,12 @@ impl OpTree {
         let Some(clip) = frame.clip else {
             unreachable!("scope opened without a clip");
         };
-        let op = match clip.group {
-            Some(group) => Op::Layer {
+        let op = match clip.layer {
+            Some(layer) => Op::Layer {
                 transform: clip.transform,
                 path: clip.path,
                 rule: clip.rule,
-                group,
+                layer,
                 body: frame.ops,
             },
             None => Op::Clip {
@@ -201,40 +204,98 @@ impl OpTree {
     }
 }
 
-/// Replays `ops` into `recorder`, resolving fonts and images through `state`
-/// and registering sources the target has not seen yet with `names` — the
-/// op that first draws a resource records its id in the same frame.
-pub fn replay(
-    ops: Vec<Op>,
-    recorder: &mut Recorder,
-    state: &mut crate::resources::Resources,
-    names: &mut RecordingResources<'_>,
-) {
+/// Shared replay surface implemented by both live [`Cx`] and static [`DrawingCx`].
+trait ReplayTarget {
+    fn fill(&mut self, path: canvas::Path, paint: Computed<Paint>);
+    fn stroke(&mut self, path: canvas::Path, style: StrokeStyle, paint: Computed<Paint>);
+    fn glyphs(&mut self, run: GlyphRun, paint: Computed<Paint>);
+    #[cfg(feature = "image")]
+    fn image(&mut self, image: &CanvasImage, dst: Rect, sampling: Sampling);
+    fn clip(&mut self, path: canvas::Path, body: impl FnOnce(&mut Self));
+    fn transform(&mut self, transform: Affine2, body: impl FnOnce(&mut Self));
+    fn layer(&mut self, layer: Layer, body: impl FnOnce(&mut Self));
+}
+
+impl ReplayTarget for Cx {
+    fn fill(&mut self, path: canvas::Path, paint: Computed<Paint>) {
+        Self::fill(self, path, paint);
+    }
+
+    fn stroke(&mut self, path: canvas::Path, style: StrokeStyle, paint: Computed<Paint>) {
+        Self::stroke(self, path, style, paint);
+    }
+
+    fn glyphs(&mut self, run: GlyphRun, paint: Computed<Paint>) {
+        Self::glyphs(self, run, paint);
+    }
+
+    #[cfg(feature = "image")]
+    fn image(&mut self, image: &CanvasImage, dst: Rect, sampling: Sampling) {
+        Self::image_sampled(self, image.source().clone(), dst, sampling);
+    }
+
+    fn clip(&mut self, path: canvas::Path, body: impl FnOnce(&mut Self)) {
+        Self::clip(self, path, body);
+    }
+
+    fn transform(&mut self, transform: Affine2, body: impl FnOnce(&mut Self)) {
+        Self::transform(self, transform, body);
+    }
+
+    fn layer(&mut self, layer: Layer, body: impl FnOnce(&mut Self)) {
+        Self::layer(self, layer, body);
+    }
+}
+
+impl ReplayTarget for DrawingCx {
+    fn fill(&mut self, path: canvas::Path, paint: Computed<Paint>) {
+        Self::fill(self, path, paint.snapshot());
+    }
+
+    fn stroke(&mut self, path: canvas::Path, style: StrokeStyle, paint: Computed<Paint>) {
+        Self::stroke(self, path, &style, paint.snapshot());
+    }
+
+    fn glyphs(&mut self, run: GlyphRun, paint: Computed<Paint>) {
+        Self::glyphs(self, &run, paint.snapshot());
+    }
+
+    #[cfg(feature = "image")]
+    fn image(&mut self, image: &CanvasImage, dst: Rect, sampling: Sampling) {
+        Self::image_sampled(self, image.source(), dst, sampling);
+    }
+
+    fn clip(&mut self, path: canvas::Path, body: impl FnOnce(&mut Self)) {
+        Self::clip(self, path, body);
+    }
+
+    fn transform(&mut self, transform: Affine2, body: impl FnOnce(&mut Self)) {
+        Self::transform(self, transform, body);
+    }
+
+    fn layer(&mut self, layer: Layer, body: impl FnOnce(&mut Self)) {
+        Self::layer(self, layer, body);
+    }
+}
+
+/// Replays `ops` into `cx`.
+pub fn replay(ops: Vec<Op>, cx: &mut Cx) {
+    let mut fonts = HashMap::new();
     for op in ops {
-        replay_op(op, recorder, state, names);
+        replay_op(op, cx, &mut fonts);
     }
 }
 
-/// Opens `shape` (pre-transformed by the op's transform) as a clip on
-/// `recorder`, honouring the fill rule, then runs `body` inside it.
-fn clip_with(
-    recorder: &mut Recorder,
-    path: BezPath,
-    rule: FillRule,
-    body: impl FnOnce(&mut Recorder),
-) {
-    match rule {
-        FillRule::EvenOdd => recorder.clip(EvenOdd(path), body),
-        FillRule::NonZero => recorder.clip(path, body),
+/// Replays `ops` into a static [`DrawingCx`] for offscreen rendering.
+#[cfg(test)]
+pub fn replay_drawing(ops: Vec<Op>, dcx: &mut DrawingCx) {
+    let mut fonts = HashMap::new();
+    for op in ops {
+        replay_op(op, dcx, &mut fonts);
     }
 }
 
-fn replay_op(
-    op: Op,
-    recorder: &mut Recorder,
-    state: &mut crate::resources::Resources,
-    names: &mut RecordingResources<'_>,
-) {
+fn replay_op<T: ReplayTarget>(op: Op, target: &mut T, fonts: &mut HashMap<(u64, u32), Font>) {
     match op {
         Op::Fill {
             transform,
@@ -242,7 +303,9 @@ fn replay_op(
             rule,
             paint,
         } => {
-            draw_shaped(recorder, transform, |r| fill_path(r, path, rule, paint));
+            draw_shaped(target, transform, |t| {
+                t.fill(bezpath_to_canvas_path(&path, rule), paint);
+            });
         }
         Op::Stroke {
             transform,
@@ -250,8 +313,12 @@ fn replay_op(
             stroke,
             paint,
         } => {
-            draw_shaped(recorder, transform, |r| {
-                r.stroke(path, stroke, paint);
+            draw_shaped(target, transform, |t| {
+                t.stroke(
+                    bezpath_to_canvas_path(&path, FillRule::NonZero),
+                    stroke,
+                    paint,
+                );
             });
         }
         Op::Glyphs {
@@ -265,7 +332,7 @@ fn replay_op(
             alpha,
         } => {
             replay_glyphs(
-                recorder, transform, &font, size, coords, glyphs, style, paint, alpha, state, names,
+                target, transform, &font, size, &coords, glyphs, style, paint, alpha, fonts,
             );
         }
         #[cfg(feature = "image")]
@@ -275,11 +342,10 @@ fn replay_op(
             dst,
             sampling,
         } => {
-            if let Some(id) = state.image(&image, names) {
-                draw_shaped(recorder, transform, |r| {
-                    r.image(id, dst, sampling);
-                });
-            }
+            let dst = Rect::new(dst.origin(), Size::new(dst.width(), dst.height()));
+            draw_shaped(target, transform, |t| {
+                t.image(&image, dst, sampling);
+            });
         }
         Op::Clip {
             transform,
@@ -287,10 +353,10 @@ fn replay_op(
             rule,
             body,
         } => {
-            let path = transform * path;
-            clip_with(recorder, path, rule, |r| {
+            let path = bezpath_to_canvas_path(&(transform * path), rule);
+            target.clip(path, |t| {
                 for op in body {
-                    replay_op(op, r, state, names);
+                    replay_op(op, t, fonts);
                 }
             });
         }
@@ -298,14 +364,14 @@ fn replay_op(
             transform,
             path,
             rule,
-            group,
+            layer,
             body,
         } => {
-            let path = transform * path;
-            clip_with(recorder, path, rule, |r| {
-                r.group(group, |r| {
+            let path = bezpath_to_canvas_path(&(transform * path), rule);
+            target.clip(path, |t| {
+                t.layer(layer, |t| {
                     for op in body {
-                        replay_op(op, r, state, names);
+                        replay_op(op, t, fonts);
                     }
                 });
             });
@@ -313,62 +379,90 @@ fn replay_op(
     }
 }
 
-/// Draws a glyph run, folding the brush alpha into an isolated group when the
-/// canvas painted the text at less than full opacity.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the fn mirrors Op::Glyphs' fields; boxing them into a struct would rename the same tuple"
+    reason = "mirrors Op::Glyphs fields directly without introducing a single-use wrapper"
 )]
-fn replay_glyphs(
-    recorder: &mut Recorder,
+fn replay_glyphs<T: ReplayTarget>(
+    target: &mut T,
     transform: Affine,
     font: &FontData,
     size: f32,
-    coords: Arc<[i16]>,
+    coords: &[i16],
     glyphs: Arc<[Glyph]>,
     style: GlyphStyle,
-    paint: Live<Paint>,
+    paint: Computed<Paint>,
     alpha: f32,
-    state: &mut crate::resources::Resources,
-    names: &mut RecordingResources<'_>,
+    fonts: &mut HashMap<(u64, u32), Font>,
 ) {
-    let Some(font_id) = state.font(font, names) else {
-        return;
-    };
-    draw_shaped(recorder, transform, |r| {
-        let run = GlyphRun {
-            font: font_id,
-            size,
-            coords,
-            glyphs,
-            style,
-        };
+    let canvas_font = fonts
+        .entry((font.data.id(), font.index))
+        .or_insert_with(|| Font::from_bytes(Arc::<[u8]>::from(font.data.data()), font.index))
+        .clone();
+    let norm_coords: Arc<[f32]> = coords.iter().map(|&c| f32::from(c) / 16384.0).collect();
+    let run = GlyphRun::new(canvas_font, size, glyphs)
+        .coords(norm_coords)
+        .style(style);
+
+    draw_shaped(target, transform, |t| {
         if alpha < 1.0 {
-            r.group(Group::new().opacity(alpha), |r| {
-                r.glyphs(run, paint);
+            t.layer(Layer::opacity(alpha), |t| {
+                t.glyphs(run, paint);
             });
         } else {
-            r.glyphs(run, paint);
+            t.glyphs(run, paint);
         }
     });
 }
 
-fn draw_shaped(recorder: &mut Recorder, transform: Affine, body: impl FnOnce(&mut Recorder)) {
+fn draw_shaped<T: ReplayTarget>(target: &mut T, transform: Affine, body: impl FnOnce(&mut T)) {
     if transform == Affine::IDENTITY {
-        body(recorder);
+        body(target);
     } else {
-        recorder.transform(transform, body);
+        target.transform(kurbo_to_affine2(transform), body);
     }
 }
 
-fn fill_path(
-    recorder: &mut Recorder,
-    path: BezPath,
-    rule: FillRule,
-    paint: impl Into<Live<Paint>>,
-) {
-    match rule {
-        FillRule::EvenOdd => recorder.fill(EvenOdd(path), paint),
-        FillRule::NonZero => recorder.fill(path, paint),
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "canvas geometry is authored in f32 points; kurbo coordinates round-trip cleanly"
+)]
+const fn kurbo_to_affine2(affine: Affine) -> Affine2 {
+    let [m00, m10, m01, m11, tx, ty] = affine.as_coeffs();
+    Affine2 {
+        a: m00 as f32,
+        b: m10 as f32,
+        c: m01 as f32,
+        d: m11 as f32,
+        e: tx as f32,
+        f: ty as f32,
     }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "canvas paths are authored in f32 points; kurbo path coordinates round-trip cleanly"
+)]
+fn bezpath_to_canvas_path(path: &BezPath, rule: FillRule) -> canvas::Path {
+    let mut builder = canvas::Path::builder().fill_rule(match rule {
+        FillRule::NonZero => canvas::FillRule::NonZero,
+        FillRule::EvenOdd => canvas::FillRule::EvenOdd,
+    });
+    for element in path.elements() {
+        builder = match *element {
+            PathEl::MoveTo(p) => builder.move_to(Point::new(p.x as f32, p.y as f32)),
+            PathEl::LineTo(p) => builder.line_to(Point::new(p.x as f32, p.y as f32)),
+            PathEl::QuadTo(c, p) => builder.quad_to(
+                Point::new(c.x as f32, c.y as f32),
+                Point::new(p.x as f32, p.y as f32),
+            ),
+            PathEl::CurveTo(c1, c2, p) => builder.cubic_to(
+                Point::new(c1.x as f32, c1.y as f32),
+                Point::new(c2.x as f32, c2.y as f32),
+                Point::new(p.x as f32, p.y as f32),
+            ),
+            PathEl::ClosePath => builder.close(),
+        };
+    }
+    builder.build()
 }

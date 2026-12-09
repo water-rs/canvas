@@ -9,8 +9,8 @@ use std::rc::Rc;
 use nami::watcher::{Context, WatcherGuard};
 use nami::{Computed, Signal};
 use waterui_core::layout::Point;
-use waterui_graphics::Color;
-use waterui_graphics::draw::{self, Paint, WorkingColor};
+use waterui_graphics::canvas::{self, Angle, Paint};
+use waterui_graphics::{Color, WorkingColor};
 
 use crate::{DrawingContext, StylePaint};
 
@@ -152,10 +152,10 @@ impl LinearGradient {
 
     /// Resolves the gradient stops into a live engine paint.
     pub(crate) fn build(&self, ctx: &mut DrawingContext) -> StylePaint {
-        let start = super::conversions::point_to_kurbo(self.start);
-        let end = super::conversions::point_to_kurbo(self.end);
+        let start = self.start;
+        let end = self.end;
         StylePaint::Signal(live_stops(ctx, &self.stops, move |colors| {
-            let mut gradient = draw::LinearGradient::new(start, end);
+            let mut gradient = canvas::LinearGradient::new(start, end);
             for (offset, color) in colors {
                 gradient = gradient.stop(offset, color);
             }
@@ -215,12 +215,13 @@ impl RadialGradient {
 
     /// Resolves the gradient stops into a live engine paint.
     pub(crate) fn build(&self, ctx: &mut DrawingContext) -> StylePaint {
-        let center0 = super::conversions::point_to_kurbo(self.center0);
-        let radius0 = f64::from(self.radius0);
-        let center1 = super::conversions::point_to_kurbo(self.center1);
-        let radius1 = f64::from(self.radius1);
+        let center0 = self.center0;
+        let radius0 = self.radius0;
+        let center1 = self.center1;
+        let radius1 = self.radius1;
         StylePaint::Signal(live_stops(ctx, &self.stops, move |colors| {
-            let mut gradient = draw::RadialGradient::two_point(center0, radius0, center1, radius1);
+            let mut gradient =
+                canvas::RadialGradient::two_point(center0, radius0, center1, radius1);
             for (offset, color) in colors {
                 gradient = gradient.stop(offset, color);
             }
@@ -275,12 +276,12 @@ impl ConicGradient {
 
     /// Resolves the gradient stops into a live engine paint.
     pub(crate) fn build(&self, ctx: &mut DrawingContext) -> StylePaint {
-        let center = super::conversions::point_to_kurbo(self.center);
-        let start_angle = f64::from(self.start_angle);
+        let center = self.center;
+        let start_angle = Angle::radians(self.start_angle);
+        let end_angle = Angle::radians(self.start_angle + core::f32::consts::TAU);
         StylePaint::Signal(live_stops(ctx, &self.stops, move |colors| {
             // Conic stops sweep a full turn from `start_angle`.
-            let mut gradient =
-                draw::SweepGradient::new(center, start_angle, start_angle + core::f64::consts::TAU);
+            let mut gradient = canvas::ConicGradient::new(center, start_angle, end_angle);
             for (offset, color) in colors {
                 gradient = gradient.stop(offset, color);
             }

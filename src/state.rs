@@ -6,8 +6,7 @@ use waterui_graphics::Color;
 use waterui_graphics::color::Srgb;
 
 // Internal imports for rendering (not exposed to users)
-use kurbo;
-use waterui_graphics::draw::BlendMode;
+use waterui_graphics::canvas::{BlendMode, Cap, Join, StrokeStyle as CanvasStrokeStyle};
 
 use super::gradient::{ConicGradient, LinearGradient, RadialGradient};
 use super::text::FontSpec;
@@ -123,11 +122,11 @@ pub enum LineCap {
 }
 
 impl LineCap {
-    pub(crate) const fn to_kurbo(self) -> kurbo::Cap {
+    pub(crate) const fn to_canvas(self) -> Cap {
         match self {
-            Self::Butt => kurbo::Cap::Butt,
-            Self::Round => kurbo::Cap::Round,
-            Self::Square => kurbo::Cap::Square,
+            Self::Butt => Cap::Butt,
+            Self::Round => Cap::Round,
+            Self::Square => Cap::Square,
         }
     }
 }
@@ -145,11 +144,11 @@ pub enum LineJoin {
 }
 
 impl LineJoin {
-    pub(crate) const fn to_kurbo(self) -> kurbo::Join {
+    pub(crate) const fn to_canvas(self) -> Join {
         match self {
-            Self::Miter => kurbo::Join::Miter,
-            Self::Round => kurbo::Join::Round,
-            Self::Bevel => kurbo::Join::Bevel,
+            Self::Miter => Join::Miter,
+            Self::Round => Join::Round,
+            Self::Bevel => Join::Bevel,
         }
     }
 }
@@ -221,17 +220,16 @@ impl DrawingState {
         Self::default()
     }
 
-    /// Builds a [`kurbo::Stroke`] from the current line styling state.
+    /// Builds a [`CanvasStrokeStyle`] from the current line styling state.
     #[must_use]
-    pub(crate) fn build_stroke(&self) -> kurbo::Stroke {
-        let mut stroke = kurbo::Stroke::new(f64::from(self.line_width))
-            .with_caps(self.line_cap.to_kurbo())
-            .with_join(self.line_join.to_kurbo())
-            .with_miter_limit(f64::from(self.miter_limit));
+    pub(crate) fn build_stroke(&self) -> CanvasStrokeStyle {
+        let mut stroke = CanvasStrokeStyle::new(self.line_width)
+            .cap(self.line_cap.to_canvas())
+            .join(self.line_join.to_canvas())
+            .miter_limit(self.miter_limit);
 
         if !self.line_dash.is_empty() {
-            let dashes: Vec<f64> = self.line_dash.iter().map(|&d| f64::from(d)).collect();
-            stroke = stroke.with_dashes(f64::from(self.line_dash_offset), dashes);
+            stroke = stroke.dash(self.line_dash.clone(), self.line_dash_offset);
         }
 
         stroke
